@@ -1,8 +1,11 @@
 # Nonogram solver
 
-Exact line-DP propagation + probing + DFS, with a CDCL SAT pass over a
-start-position encoding for whatever the first pass leaves unsolved.
-Deterministic: every budget is counted, never wall-clock.
+Two stages. Exact line-automaton propagation, probing and depth-first
+search clear the small and middle instances. Whatever remains goes to a
+built-in CDCL SAT solver over a block-start encoding, with a hard-capped
+learnt-clause database, Luby/LBD restarts, and one shared conflict pool
+concentrated on the smallest unsolved encodings first. Deterministic:
+every budget is a counted quantity, never a wall-clock reading.
 
 Entry for the make.fun bounty
 https://make.fun/bounty/nonogram-solver-01-run-20261202

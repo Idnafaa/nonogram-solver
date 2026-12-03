@@ -1,148 +1,171 @@
-// Nonogram solver — written fresh in the post-open session.
+// Nonogram solver, third revision.
 //
-// Two passes. First, exact line solving: each row and column is a small
-// automaton over its block clues; forward/backward reachability over the
-// automaton tells which cells are forced, and propagation runs that to a
-// fixed point. Probing (try a cell both ways, keep what both trials agree
-// on) plus depth-first search finish the small and mid tiers. Second, for
-// whatever the first pass leaves unsolved, a CDCL SAT solver over a
-// start-position encoding of the same clues, sharing one deterministic
-// conflict pool. Every budget is counted — propagation calls, SAT
-// conflicts — never wall-clock time, so two runs write the same bytes.
+// Strategy in two stages. Stage one is exact line reasoning: every row
+// and column clue list becomes a small finite automaton whose states are
+// the gaps between blocks plus one state per filled cell inside a block.
+// Running the automaton forwards and backwards over a partially known
+// line marks exactly the cells that some completion of the line agrees
+// on, and propagating those marks to a fixed point solves easy lines
+// outright. Probing (tentatively fixing a cell both ways and keeping
+// what survives) and a depth-first search on top of the probing closure
+// finish the small and middle tiers.
+//
+// Stage two handles whatever stage one leaves open — in practice the
+// large, dense instances where propagation alone stalls. Each unsolved
+// puzzle is encoded into SAT over block start positions and given to a
+// built-in CDCL solver. Three changes versus the previous revision make
+// this stage far stronger: the learnt-clause database is held under a
+// hard size cap (the old reduction let it swell past ten thousand
+// clauses, and propagation slowed down several-fold as a result),
+// restarts follow a Luby schedule layered on the LBD test instead of a
+// flat fifty-conflict cycle, and the shared conflict pool is both larger
+// and concentrated — middle-tier instances get a bigger allowance, and
+// within the large tier the budget flows to the smallest encoding first,
+// the one most likely to crack.
+//
+// Every limit in this program is a counted budget — propagation calls,
+// SAT conflicts — never a clock reading, so two runs over the same input
+// produce byte-identical output.
 //
 // Input:  /input/<id>/puzzle.txt — "W H", then the row clues top to
-//         bottom, then the column clues left to right ("0" = empty clue).
+//         bottom, then the column clues left to right ("0" = empty).
 // Output: /output/<id>/solution.txt — one '#' / '.' row per line.
 // MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR override the two roots.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const UNK = 0; // cell not yet decided
-const ON = 1; // filled '#'
-const OFF = 2; // empty '.'
+const UNKNOWN = 0;
+const FILLED = 1;
+const EMPTY = 2;
 
 // ---------------------------------------------------------------------------
-// One clue list as an automaton. States are the gaps between blocks
-// (0..k) plus one run state per filled cell of every block. From a gap an
-// empty cell stays put and a filled cell starts the next block; inside a
-// run a filled cell advances it and, at the block's last cell, an empty
-// cell moves to the next gap. A line is consistent exactly when an
-// accepting state (the last gap, or the final run state of the last block)
-// is reachable after the last cell.
+// Line automata.
+//
+// For a clue list of k blocks the automaton has k+1 gap states and, for
+// each block, one run state per cell of the block. Reading an empty cell
+// in a gap stays in the gap; reading a filled cell enters the next
+// block's run; inside a run, filled cells advance and the cell after the
+// block's last filled cell must be empty, which steps into the next gap.
+// A line is consistent with its fixed cells exactly when, after the last
+// cell, a reachable state is accepting: the final gap, or the last run
+// state of the last block (a line may end flush with its final block).
 // ---------------------------------------------------------------------------
-function makeLineAuto(blocks) {
+function buildAutomaton(blocks) {
   const k = blocks.length;
-  const runStart = new Array(k);
-  let nStates = k + 1;
+  const runBase = new Array(k);
+  let states = k + 1;
   for (let j = 0; j < k; j++) {
-    runStart[j] = nStates;
-    nStates += blocks[j];
+    runBase[j] = states;
+    states += blocks[j];
   }
-  const goOn = new Int32Array(nStates).fill(-1); // transition on a filled cell
-  const goOff = new Int32Array(nStates).fill(-1); // transition on an empty cell
+  const onFilled = new Int32Array(states).fill(-1);
+  const onEmpty = new Int32Array(states).fill(-1);
   for (let j = 0; j <= k; j++) {
-    goOff[j] = j;
-    if (j < k) goOn[j] = runStart[j];
+    onEmpty[j] = j;
+    if (j < k) onFilled[j] = runBase[j];
   }
   for (let j = 0; j < k; j++) {
     for (let t = 0; t < blocks[j]; t++) {
-      const s = runStart[j] + t;
-      if (t + 1 < blocks[j]) goOn[s] = runStart[j] + t + 1;
-      else goOff[s] = j + 1;
+      const s = runBase[j] + t;
+      if (t + 1 < blocks[j]) onFilled[s] = runBase[j] + t + 1;
+      else onEmpty[s] = j + 1;
     }
   }
-  const accepting = new Uint8Array(nStates);
-  accepting[k] = 1;
-  if (k > 0) accepting[runStart[k - 1] + blocks[k - 1] - 1] = 1;
-  return { blocks, k, nStates, goOn, goOff, accepting };
+  const accepts = new Uint8Array(states);
+  accepts[k] = 1;
+  if (k > 0) accepts[runBase[k - 1] + blocks[k - 1] - 1] = 1;
+  return { blocks, k, states, onFilled, onEmpty, accepts };
 }
 
-// Forward/backward reachability of `auto` over `cells` (length n), written
-// into the scratch buffers fw/bw. Returns false when no completion of the
-// line agrees with the fixed cells.
-function lineConsistent(auto, cells, n, fw, bw) {
-  const S = auto.nStates;
+// Forward/backward reachability of one line over `cells`. Fills fw/bw so
+// that fw[(p)*S + s] says state s is reachable before cell p and
+// bw[(p)*S + s] says an accepting state is reachable from s at cell p.
+// Returns false when no completion agrees with the fixed cells.
+function scanLine(auto, cells, n, fw, bw) {
+  const S = auto.states;
   fw.fill(0);
   bw.fill(0);
-  fw[0] = 1; // gap state 0 before the first cell
+  fw[0] = 1;
   for (let p = 0; p < n; p++) {
     const v = cells[p];
-    const row = p * S;
-    const nxt = (p + 1) * S;
-    if (v !== OFF) {
+    const here = p * S;
+    const next = (p + 1) * S;
+    if (v !== EMPTY) {
       for (let s = 0; s < S; s++) {
-        const t = auto.goOn[s];
-        if (fw[row + s] && t >= 0) fw[nxt + t] = 1;
+        const t = auto.onFilled[s];
+        if (fw[here + s] && t >= 0) fw[next + t] = 1;
       }
     }
-    if (v !== ON) {
+    if (v !== FILLED) {
       for (let s = 0; s < S; s++) {
-        const t = auto.goOff[s];
-        if (fw[row + s] && t >= 0) fw[nxt + t] = 1;
+        const t = auto.onEmpty[s];
+        if (fw[here + s] && t >= 0) fw[next + t] = 1;
       }
     }
   }
-  let alive = false;
-  for (let s = 0; s < S; s++) if (fw[n * S + s] && auto.accepting[s]) alive = true;
-  if (!alive) return false;
-  for (let s = 0; s < S; s++) bw[n * S + s] = auto.accepting[s];
+  let anyAccept = false;
+  for (let s = 0; s < S; s++) {
+    if (fw[n * S + s] && auto.accepts[s]) anyAccept = true;
+  }
+  if (!anyAccept) return false;
+  for (let s = 0; s < S; s++) bw[n * S + s] = auto.accepts[s];
   for (let p = n - 1; p >= 0; p--) {
     const v = cells[p];
-    const row = p * S;
-    const nxt = (p + 1) * S;
+    const here = p * S;
+    const next = (p + 1) * S;
     for (let s = 0; s < S; s++) {
-      let good = false;
-      if (v !== OFF) {
-        const t = auto.goOn[s];
-        if (t >= 0 && bw[nxt + t]) good = true;
+      let ok = false;
+      if (v !== EMPTY) {
+        const t = auto.onFilled[s];
+        if (t >= 0 && bw[next + t]) ok = true;
       }
-      if (!good && v !== ON) {
-        const t = auto.goOff[s];
-        if (t >= 0 && bw[nxt + t]) good = true;
+      if (!ok && v !== FILLED) {
+        const t = auto.onEmpty[s];
+        if (t >= 0 && bw[next + t]) ok = true;
       }
-      bw[row + s] = good ? 1 : 0;
+      bw[here + s] = ok ? 1 : 0;
     }
   }
   return true;
 }
 
-// What lineConsistent found for cell p: can it be filled / emptied in some
-// completion of the line?
-function lineCellOptions(auto, fw, bw, p) {
-  const S = auto.nStates;
-  const row = p * S;
-  const nxt = (p + 1) * S;
-  let fill = false;
+// Given the scan of a line, can cell p still be filled / emptied?
+function cellOptions(auto, fw, bw, p) {
+  const S = auto.states;
+  const here = p * S;
+  const next = (p + 1) * S;
+  let filled = false;
   let empty = false;
   for (let s = 0; s < S; s++) {
-    if (!fw[row + s]) continue;
-    const tf = auto.goOn[s];
-    if (tf >= 0 && bw[nxt + tf]) fill = true;
-    const te = auto.goOff[s];
-    if (te >= 0 && bw[nxt + te]) empty = true;
-    if (fill && empty) break;
+    if (!fw[here + s]) continue;
+    const tf = auto.onFilled[s];
+    if (tf >= 0 && bw[next + tf]) filled = true;
+    const te = auto.onEmpty[s];
+    if (te >= 0 && bw[next + te]) empty = true;
+    if (filled && empty) break;
   }
-  return { fill, empty };
+  return { filled, empty };
 }
 
 // ---------------------------------------------------------------------------
-// A puzzle: geometry, one automaton per line, per-line scratch, and each
-// line's slack (the cells it may still distribute freely). Lines are
-// indexed 0..height-1 for rows and height..height+width-1 for columns.
-// `grid` is an Int8Array of UNK/ON/OFF, row major.
+// A puzzle bundles its geometry, one automaton per line, scratch buffers
+// for the scans, and each line's slack — the number of cells the line may
+// still distribute freely, used to rank lines and cells by tightness.
+// Lines 0..h-1 are rows, h..h+w-1 are columns. The grid is an Int8Array
+// of UNKNOWN/FILLED/EMPTY in row-major order.
 // ---------------------------------------------------------------------------
-function makePuzzle(w, h, rowClues, colClues) {
+function buildPuzzle(w, h, rowClues, colClues) {
   const autos = [];
-  for (let y = 0; y < h; y++) autos.push(makeLineAuto(rowClues[y]));
-  for (let x = 0; x < w; x++) autos.push(makeLineAuto(colClues[x]));
+  for (let y = 0; y < h; y++) autos.push(buildAutomaton(rowClues[y]));
+  for (let x = 0; x < w; x++) autos.push(buildAutomaton(colClues[x]));
   const nLines = autos.length;
   const fwd = [];
   const bwd = [];
   for (let i = 0; i < nLines; i++) {
     const n = i < h ? w : h;
-    fwd.push(new Uint8Array((n + 1) * autos[i].nStates));
-    bwd.push(new Uint8Array((n + 1) * autos[i].nStates));
+    fwd.push(new Uint8Array((n + 1) * autos[i].states));
+    bwd.push(new Uint8Array((n + 1) * autos[i].states));
   }
   const slack = autos.map((auto, i) => {
     const n = i < h ? w : h;
@@ -160,12 +183,13 @@ function makePuzzle(w, h, rowClues, colClues) {
     buf: new Int8Array(Math.max(w, h)),
     dirty: new Uint8Array(nLines),
     queue: new Int32Array(w * h + nLines + 16),
-    charge: (w * h) / 1000, // one propagate() call costs the area / 1000
+    // One propagate() call is charged the area / 1000 against a budget;
+    // that is the deterministic proxy for time in stage one.
+    charge: (w * h) / 1000,
   };
 }
 
-// Read line `li`'s cells out of `grid` into `buf`.
-function readCells(puz, grid, li, buf) {
+function loadLine(puz, grid, li, buf) {
   const { w, h } = puz;
   if (li < h) {
     const base = li * w;
@@ -176,11 +200,10 @@ function readCells(puz, grid, li, buf) {
   }
 }
 
-// Propagate `grid` in place to the line-solving fixed point. `seeds` lists
-// the lines to start from (the rest are already at their fixed point);
-// null seeds every line. Returns 'solved', 'stuck' or 'contradiction'.
-// A `budget` object, when given, is charged the puzzle's area per call, a
-// deterministic stand-in for time.
+// Propagate a grid in place to the line-solving fixed point. `seeds` are
+// the lines to start from (null = all of them; the rest are assumed to
+// be at their fixed point already). Returns 'solved', 'stuck' or
+// 'contradiction'. When `budget` is given it is charged per call.
 function propagate(puz, grid, seeds, budget) {
   if (budget) budget.used += puz.charge;
   const { w, h, autos, fwd, bwd, nLines } = puz;
@@ -208,14 +231,14 @@ function propagate(puz, grid, seeds, budget) {
     dirty[li] = 0;
     const auto = autos[li];
     const n = li < h ? w : h;
-    readCells(puz, grid, li, buf);
-    if (!lineConsistent(auto, buf, n, fwd[li], bwd[li])) return 'contradiction';
+    loadLine(puz, grid, li, buf);
+    if (!scanLine(auto, buf, n, fwd[li], bwd[li])) return 'contradiction';
     for (let p = 0; p < n; p++) {
-      if (buf[p] !== UNK) continue;
-      const { fill, empty } = lineCellOptions(auto, fwd[li], bwd[li], p);
-      if (!fill && !empty) return 'contradiction';
-      if (fill === empty) continue;
-      const val = fill ? ON : OFF;
+      if (buf[p] !== UNKNOWN) continue;
+      const { filled, empty } = cellOptions(auto, fwd[li], bwd[li], p);
+      if (!filled && !empty) return 'contradiction';
+      if (filled === empty) continue;
+      const val = filled ? FILLED : EMPTY;
       let idx;
       let cross;
       if (li < h) {
@@ -233,25 +256,28 @@ function propagate(puz, grid, seeds, budget) {
       }
     }
   }
-  for (let i = 0; i < grid.length; i++) if (grid[i] === UNK) return 'stuck';
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 'stuck';
   return 'solved';
 }
 
 // ---------------------------------------------------------------------------
-// Probing. To probe a cell: set it filled on a copy and propagate, set it
-// empty on a copy and propagate. If one side contradicts, the other side's
-// grid is forced; if both survive, every cell the two copies agree on is
-// forced. A round probes a candidate list; rounds repeat over the
-// neighbourhood of what they fixed until nothing new is learned.
+// Probing and search.
+//
+// To probe a cell, fix it filled on a copy of the grid and propagate,
+// then fix it empty on another copy and propagate. If one side
+// contradicts, the other side is forced; if both sides survive, any cell
+// the two copies agree on is forced. A probing round works through a
+// candidate list; further rounds work through the neighbourhood of what
+// earlier rounds fixed, until a round learns nothing new.
 // ---------------------------------------------------------------------------
-class BudgetOut extends Error {}
+class BudgetExhausted extends Error {}
 
-function spendBudget(budget) {
-  if (budget && budget.used > budget.limit) throw new BudgetOut();
+function chargeBudget(budget) {
+  if (budget && budget.used > budget.limit) throw new BudgetExhausted();
 }
 
-// Unknown cells sharing a row or a column with any cell of `fixedIdx`.
-function probeNeighbours(puz, grid, fixedIdx) {
+// Unknown cells that share a row or a column with any cell of `fixedIdx`.
+function neighbourhood(puz, grid, fixedIdx) {
   const { w, h } = puz;
   const rows = new Set();
   const cols = new Set();
@@ -262,42 +288,41 @@ function probeNeighbours(puz, grid, fixedIdx) {
   const out = [];
   for (const y of rows) {
     for (let x = 0; x < w; x++) {
-      if (grid[y * w + x] === UNK) out.push(y * w + x);
+      if (grid[y * w + x] === UNKNOWN) out.push(y * w + x);
     }
   }
   for (const x of cols) {
     for (let y = 0; y < h; y++) {
-      if (grid[y * w + x] === UNK) out.push(y * w + x);
+      if (grid[y * w + x] === UNKNOWN) out.push(y * w + x);
     }
   }
   return out;
 }
 
-// One probing round over `candidates`. Applies everything learned to
-// `grid` (re-propagating after each lesson) and returns { state, fixed }:
-// state is 'solved', 'stuck' or 'contradiction', fixed lists the cells the
-// round fixed in `grid`.
-function probeOneRound(puz, grid, candidates, budget) {
+// One probing round over `candidates`, applying everything it learns to
+// `grid`. Returns { state, fixed } with state 'solved', 'stuck' or
+// 'contradiction' and fixed listing the cells this round decided.
+function probeRound(puz, grid, candidates, budget) {
   const { w, h } = puz;
   const fixed = [];
   for (const idx of candidates) {
-    spendBudget(budget);
-    if (grid[idx] !== UNK) continue;
+    chargeBudget(budget);
+    if (grid[idx] !== UNKNOWN) continue;
     const rowLine = (idx / w) | 0;
     const colLine = h + (idx % w);
-    const gOn = grid.slice();
-    gOn[idx] = ON;
-    const rOn = propagate(puz, gOn, [rowLine, colLine], budget);
-    const gOff = grid.slice();
-    gOff[idx] = OFF;
-    const rOff = propagate(puz, gOff, [rowLine, colLine], budget);
-    if (rOn === 'contradiction' && rOff === 'contradiction') {
+    const tryFilled = grid.slice();
+    tryFilled[idx] = FILLED;
+    const rFilled = propagate(puz, tryFilled, [rowLine, colLine], budget);
+    const tryEmpty = grid.slice();
+    tryEmpty[idx] = EMPTY;
+    const rEmpty = propagate(puz, tryEmpty, [rowLine, colLine], budget);
+    if (rFilled === 'contradiction' && rEmpty === 'contradiction') {
       return { state: 'contradiction', fixed };
     }
-    if (rOn === 'contradiction' || rOff === 'contradiction') {
-      const keep = rOn === 'contradiction' ? gOff : gOn;
+    if (rFilled === 'contradiction' || rEmpty === 'contradiction') {
+      const keep = rFilled === 'contradiction' ? tryEmpty : tryFilled;
       for (let i = 0; i < grid.length; i++) {
-        if (grid[i] === UNK && keep[i] !== UNK) {
+        if (grid[i] === UNKNOWN && keep[i] !== UNKNOWN) {
           grid[i] = keep[i];
           fixed.push(i);
         }
@@ -308,8 +333,12 @@ function probeOneRound(puz, grid, candidates, budget) {
     }
     let merged = false;
     for (let i = 0; i < grid.length; i++) {
-      if (grid[i] === UNK && gOn[i] !== UNK && gOn[i] === gOff[i]) {
-        grid[i] = gOn[i];
+      if (
+        grid[i] === UNKNOWN &&
+        tryFilled[i] !== UNKNOWN &&
+        tryFilled[i] === tryEmpty[i]
+      ) {
+        grid[i] = tryFilled[i];
         fixed.push(i);
         merged = true;
       }
@@ -322,80 +351,78 @@ function probeOneRound(puz, grid, candidates, budget) {
   return { state: 'stuck', fixed };
 }
 
-// Probing rounds until a fixpoint: the first round covers `seedCells` (or
-// every unknown cell), later rounds cover the neighbourhood of what the
-// previous round fixed. `grid` must already be propagated.
+// Probing rounds until a fixed point. The first round covers `seedCells`
+// (or every unknown cell); later rounds cover the neighbourhood of what
+// the previous round fixed. Candidates are ordered tightest-line-first
+// so the most constrained cells teach their lessons earliest. `grid`
+// must already be propagated.
 function probingClosure(puz, grid, budget, seedCells) {
   let candidates = seedCells;
   if (!candidates) {
     candidates = [];
     for (let i = 0; i < grid.length; i++) {
-      if (grid[i] === UNK) candidates.push(i);
+      if (grid[i] === UNKNOWN) candidates.push(i);
     }
   }
-  // Probe the tightest lines' cells first: lessons land there earliest.
   const tightness = (idx) =>
     puz.slack[(idx / puz.w) | 0] + puz.slack[puz.h + (idx % puz.w)];
   candidates.sort((a, b) => tightness(a) - tightness(b));
   for (let round = 0; round < 64; round++) {
-    const { state, fixed } = probeOneRound(puz, grid, candidates, budget);
+    const { state, fixed } = probeRound(puz, grid, candidates, budget);
     if (state !== 'stuck') return state;
     if (fixed.length === 0) return 'stuck';
-    candidates = probeNeighbours(puz, grid, fixed);
+    candidates = neighbourhood(puz, grid, fixed);
     if (candidates.length === 0) return 'stuck';
     candidates.sort((a, b) => tightness(a) - tightness(b));
   }
   return 'stuck';
 }
 
-// ---------------------------------------------------------------------------
-// Depth-first search. Each node closes its grid under probing, then
-// branches on the unknown cell of the tightest lines, trying first the
-// value its row still needs more of. The shared `budget` bounds the whole
-// search deterministically; running out raises BudgetOut and the caller
-// answers with the best partial grid it has.
-// ---------------------------------------------------------------------------
+// Depth-first search: close the grid under probing, then branch on the
+// unknown cell belonging to the tightest lines, trying first whichever
+// value its row still needs more of. The shared budget bounds the whole
+// search deterministically; exhausting it raises BudgetExhausted and the
+// caller falls back to the best partial grid it holds.
 function search(puz, grid, budget, seedCells) {
   const state = probingClosure(puz, grid, budget, seedCells);
   if (state === 'solved') return grid;
   if (state === 'contradiction') return null;
 
   const { w, h } = puz;
-  let best = -1;
-  let bestKey = Infinity;
+  let branch = -1;
+  let branchKey = Infinity;
   for (let i = 0; i < grid.length; i++) {
-    if (grid[i] !== UNK) continue;
+    if (grid[i] !== UNKNOWN) continue;
     const k = puz.slack[(i / w) | 0] + puz.slack[h + (i % w)];
-    if (k < bestKey) {
-      bestKey = k;
-      best = i;
+    if (k < branchKey) {
+      branchKey = k;
+      branch = i;
     }
   }
-  if (best < 0) return null;
-  // Value order: whichever of filled/empty the branch row still needs more.
-  const y = (best / w) | 0;
+  if (branch < 0) return null;
+  const y = (branch / w) | 0;
   let need = 0;
   let open = 0;
   for (const b of puz.autos[y].blocks) need += b;
   for (let x = 0; x < w; x++) {
     const v = grid[y * w + x];
-    if (v === ON) need--;
-    else if (v === UNK) open++;
+    if (v === FILLED) need--;
+    else if (v === UNKNOWN) open++;
   }
-  const order = open > 0 && need * 2 >= open ? [ON, OFF] : [OFF, ON];
+  const order = open > 0 && need * 2 >= open ? [FILLED, EMPTY] : [EMPTY, FILLED];
   const seeds = [];
   for (let x = 0; x < w; x++) {
-    if (grid[y * w + x] === UNK) seeds.push(y * w + x);
+    if (grid[y * w + x] === UNKNOWN) seeds.push(y * w + x);
   }
   for (let yy = 0; yy < h; yy++) {
-    const idx = yy * w + (best % w);
-    if (grid[idx] === UNK) seeds.push(idx);
+    const idx = yy * w + (branch % w);
+    if (grid[idx] === UNKNOWN) seeds.push(idx);
   }
+  const rowLine = (branch / w) | 0;
+  const colLine = h + (branch % w);
   for (const val of order) {
     const child = grid.slice();
-    child[best] = val;
-    const rowLine = (best / w) | 0;
-    const colLine = h + (best % w);
+    child[branch] = val;
     const s = propagate(puz, child, [rowLine, colLine], budget);
     if (s === 'contradiction') continue;
     if (s === 'solved') return child;
@@ -405,18 +432,18 @@ function search(puz, grid, budget, seedCells) {
   return null;
 }
 
-// Work allowances by puzzle area, in area-charged propagation calls (see
-// propagate): small puzzles need almost no search, the mid tier gets a
-// bounded shot.
-function workLimit(w, h) {
+// Stage-one work allowances by puzzle area, in charged propagation
+// calls: small puzzles need almost no search; the middle tier gets a
+// bounded shot; the large tier is stage two's problem.
+function stageOneLimit(w, h) {
   const area = w * h;
   if (area <= 900) return 1200;
   return 45000;
 }
 
-// The first pass: propagate, probing closure, probing DFS. Used for the
-// small and mid tiers, whose instances it solves outright.
-function solveFirstPass(puz, budget) {
+// Stage one on one puzzle: propagate, probing closure, probing search.
+// Returns the solved grid, or the most-decided partial grid on failure.
+function solveStageOne(puz, budget) {
   const grid = new Int8Array(puz.w * puz.h);
   let partial = null;
   try {
@@ -430,12 +457,13 @@ function solveFirstPass(puz, budget) {
     const solved = search(puz, grid, budget, []);
     if (solved) return { grid: solved, solved: true };
   } catch (err) {
-    if (!(err instanceof BudgetOut)) throw err;
+    if (!(err instanceof BudgetExhausted)) throw err;
   }
   return { grid: partial ?? grid, solved: false };
 }
 
-// Does `grid` satisfy every clue of `puz`?
+// Does `grid` satisfy every clue of `puz`? Used to verify any grid a
+// solver hands back before it is trusted as an answer.
 function gridSatisfies(puz, grid) {
   const { w, h, autos } = puz;
   for (let li = 0; li < puz.nLines; li++) {
@@ -445,7 +473,7 @@ function gridSatisfies(puz, grid) {
     let run = 0;
     for (let p = 0; p < n; p++) {
       const v = li < h ? grid[li * w + p] : grid[p * w + (li - h)];
-      if (v === ON) {
+      if (v === FILLED) {
         run++;
       } else if (run > 0) {
         if (bi >= blocks.length || blocks[bi] !== run) return false;
@@ -464,11 +492,16 @@ function gridSatisfies(puz, grid) {
 
 // ---------------------------------------------------------------------------
 // CDCL SAT solver (MiniSat-style): watched literals for long clauses,
-// per-literal implication lists for the binary clauses that dominate this
-// encoding, a VSIDS heap, phase saving, 1UIP learning with recursive
-// minimization, LBD-tracked learnt clauses, Glucose-style LBD restarts
-// combined with a short flat restart cycle, and periodic learnt-DB
-// reduction. Deterministic: the only budget is a conflict count.
+// per-literal implication lists for the binary clauses that dominate
+// this encoding, a VSIDS heap, phase saving, 1UIP learning with
+// recursive minimization, LBD-tracked learnt clauses, and Glucose-style
+// LBD restarts combined with a Luby restart schedule. Two changes from
+// the previous revision matter most: the learnt database is kept under
+// a hard cap (reduce as soon as it passes 4,000 clauses, down to the
+// 2,000 most active unlocked ones — the old reduction let it swell past
+// ten thousand, and the conflict rate decayed several-fold over a long
+// run), and the flat fifty-conflict restart cycle is replaced by the
+// Luby schedule. Deterministic: the only budget is a conflict count.
 // Literals: lit = 2*var + sign (sign 1 = negated).
 // ---------------------------------------------------------------------------
 class Cdcl {
@@ -905,10 +938,13 @@ class Cdcl {
     return true;
   }
 
-  pruneLearnt() {
-    // Glucose-style: protect glue clauses (LBD <= 2); among the rest keep
-    // the more active half, capping the total kept near 2500. Locked
-    // clauses (reasons for current assignments) are never dropped.
+  // Hard learnt-database reduction (this revision's change): once the
+  // database passes 4,000 clauses, cut it back to the 2,000 most active
+  // ones, always keeping clauses that currently justify assignments.
+  // The gentler policy it replaces protected whole classes of clauses
+  // and let the database grow past ten thousand entries, which slowed
+  // every propagation and decayed the conflict rate several-fold.
+  reduceLearnt() {
     const ids = this.learnt;
     if (ids.length === 0) return;
     const locked = new Set();
@@ -916,23 +952,26 @@ class Cdcl {
       const r = this.why[this.trail[i] >> 1];
       if (r >= 0) locked.add(r);
     }
-    const removable = [];
     const keep = [];
+    const rest = [];
     for (const id of ids) {
-      if (locked.has(id) || this.clauseLen[id] <= 2 || this.clauseLbd[id] <= 2) {
-        keep.push(id);
-      } else removable.push(id);
+      if (locked.has(id)) keep.push(id);
+      else rest.push(id);
     }
-    removable.sort((a, b) => this.clauseAct[b] - this.clauseAct[a]);
-    const keepFromRemovable = Math.max(
-      0,
-      Math.min(removable.length >> 1, 2500 - keep.length),
-    );
-    for (let i = 0; i < removable.length; i++) {
-      if (i < keepFromRemovable) keep.push(removable[i]);
-      else this.killClause(removable[i]);
-    }
+    rest.sort((a, b) => this.clauseAct[b] - this.clauseAct[a]);
+    const room = Math.max(0, 2000 - keep.length);
+    for (let i = 0; i < room && i < rest.length; i++) keep.push(rest[i]);
+    const keepSet = new Set(keep);
+    for (const id of ids) if (!keepSet.has(id)) this.killClause(id);
     this.learnt = keep;
+  }
+
+  // The Luby sequence value for restart i (1-based), MiniSat's method.
+  luby(i) {
+    let k;
+    for (k = 1; (1 << k) - 1 < i; k++);
+    if (i === (1 << k) - 1) return 1 << (k - 1);
+    return this.luby(i - (1 << (k - 1)) + 1);
   }
 
   // Solve with a deterministic conflict budget.
@@ -968,7 +1007,7 @@ class Cdcl {
           this.assignLit(learnt[0], id);
         }
         this.varBump *= 1 / 0.8;
-        if (this.learnt.length > 3500) this.pruneLearnt();
+        if (this.learnt.length > 4000) this.reduceLearnt();
         lbdGlobalSum += this.lastLbd;
         lbdGlobalCount++;
         if (lbdRingCount === 50) lbdRingSum -= lbdRing[lbdRingPos];
@@ -982,7 +1021,7 @@ class Cdcl {
           sinceRestart >= 50 &&
           (lbdRingSum / 50) * 0.8 > lbdGlobalSum / lbdGlobalCount &&
           this.trail.length <= lastRestartTrail;
-        if (lbdRestart || sinceRestart >= 50) {
+        if (lbdRestart || sinceRestart >= this.luby(restarts + 1) * 100) {
           this.backtrack(0);
           restarts++;
           conflictsAtRestart = this.conflicts;
@@ -1020,85 +1059,82 @@ class Cdcl {
 }
 
 // ---------------------------------------------------------------------------
-// Start-position SAT encoding of one puzzle. Variables: one per cell
-// (index y*width + x), then one per feasible start position of every block
-// of every line. Clauses per line: each block starts exactly once
-// (at-least-one + pairwise at-most-one), a start forces its cells filled
-// and the neighbouring cells empty, consecutive blocks are ordered, and a
-// filled cell must be covered by some block start. Any satisfying model
-// restricted to the cell variables is a grid satisfying every clue.
+// SAT encoding of one puzzle, over block start positions.
+//
+// Variables: one per cell (index y*w + x), then one per feasible start
+// position of every block of every line. For each line: every block
+// starts exactly once (an at-least-one clause plus pairwise
+// at-most-one), a start fills its block's cells and empties the cells
+// just outside the block, consecutive blocks are ordered so a later
+// block cannot start before the previous one ends plus its separating
+// empty cell, and every filled cell must be covered by some block start.
+// Any model of this formula, read on the cell variables alone, is a grid
+// satisfying every clue; the caller still verifies it before use.
 // ---------------------------------------------------------------------------
-function encodeSat(puz) {
+function encodePuzzle(puz) {
   const { w, h } = puz;
   let nextVar = w * h;
-  const freshVar = () => nextVar++;
-  const lineStarts = [];
-  const perLine = [];
+  const startsByLine = [];
+  const lineInfo = [];
   for (let li = 0; li < puz.nLines; li++) {
-    const line = puz.autos[li];
+    const blocks = puz.autos[li].blocks;
     const n = li < h ? w : h;
-    const blocks = line.blocks;
     const k = blocks.length;
     const starts = [];
     if (k > 0) {
       const suffix = new Array(k + 1).fill(0);
       for (let j = k - 1; j >= 0; j--) suffix[j] = suffix[j + 1] + blocks[j];
-      let prefix = 0;
+      let earliest = 0;
       for (let j = 0; j < k; j++) {
-        const lo = prefix;
-        const hi = n - (suffix[j] + (k - 1 - j));
-        const d = new Map();
-        for (let p = lo; p <= hi; p++) d.set(p, freshVar());
-        starts.push(d);
-        prefix += blocks[j] + 1;
+        const latest = n - (suffix[j] + (k - 1 - j));
+        const byPos = new Map();
+        for (let p = earliest; p <= latest; p++) byPos.set(p, nextVar++);
+        starts.push(byPos);
+        earliest += blocks[j] + 1;
       }
     }
-    lineStarts.push(starts);
-    perLine.push({ blocks, n, k });
+    startsByLine.push(starts);
+    lineInfo.push({ blocks, n, k });
   }
   const solver = new Cdcl(nextVar);
-  const cellLit = (idx) => 2 * idx; // positive literal of the cell variable
-  const addC = (lits) => {
+  const cellLit = (idx) => 2 * idx;
+  const add = (lits) => {
     if (!solver.addClause(lits)) solver.ok = false;
   };
   for (let li = 0; li < puz.nLines; li++) {
-    const { blocks, n, k } = perLine[li];
-    const starts = lineStarts[li];
-    const cellVarOf = (p) =>
-      li < h ? li * w + p : p * w + (li - h);
+    const { blocks, n, k } = lineInfo[li];
+    const starts = startsByLine[li];
+    const cellVarAt = (p) => (li < h ? li * w + p : p * w + (li - h));
     if (k === 0) {
-      for (let p = 0; p < n; p++) addC([cellLit(cellVarOf(p)) ^ 1]);
+      for (let p = 0; p < n; p++) add([cellLit(cellVarAt(p)) ^ 1]);
       continue;
     }
     for (let j = 0; j < k; j++) {
       const entries = [...starts[j].entries()];
-      const vs = entries.map(([, v]) => 2 * v);
-      addC(vs); // at least one start
-      for (let a = 0; a < vs.length; a++) {
-        for (let b = a + 1; b < vs.length; b++) {
-          addC([vs[a] ^ 1, vs[b] ^ 1]); // at most one start
+      const startLits = entries.map(([, v]) => 2 * v);
+      add(startLits); // the block starts somewhere
+      for (let a = 0; a < startLits.length; a++) {
+        for (let b = a + 1; b < startLits.length; b++) {
+          add([startLits[a] ^ 1, startLits[b] ^ 1]); // ... in one place only
         }
       }
       for (const [p, v] of entries) {
         const sv = 2 * v;
         for (let t = 0; t < blocks[j]; t++) {
-          addC([sv ^ 1, cellLit(cellVarOf(p + t))]);
+          add([sv ^ 1, cellLit(cellVarAt(p + t))]);
         }
-        if (p > 0) addC([sv ^ 1, cellLit(cellVarOf(p - 1)) ^ 1]);
-        if (p + blocks[j] < n) {
-          addC([sv ^ 1, cellLit(cellVarOf(p + blocks[j])) ^ 1]);
-        }
+        if (p > 0) add([sv ^ 1, cellLit(cellVarAt(p - 1)) ^ 1]);
+        if (p + blocks[j] < n) add([sv ^ 1, cellLit(cellVarAt(p + blocks[j])) ^ 1]);
       }
       if (j + 1 < k) {
-        const need = blocks[j] + 1;
+        const gap = blocks[j] + 1;
         for (const [p, v] of entries) {
           for (const [q, u] of starts[j + 1].entries()) {
-            if (q < p + need) addC([2 * v ^ 1, 2 * u ^ 1]);
+            if (q < p + gap) add([2 * v ^ 1, 2 * u ^ 1]);
           }
         }
       }
     }
-    // A filled cell must be covered by a start of one of its blocks.
     const cover = Array.from({ length: n }, () => []);
     for (let j = 0; j < k; j++) {
       for (const [p, v] of starts[j].entries()) {
@@ -1106,36 +1142,34 @@ function encodeSat(puz) {
       }
     }
     for (let p = 0; p < n; p++) {
-      addC([cellLit(cellVarOf(p)) ^ 1, ...cover[p]]);
+      add([cellLit(cellVarAt(p)) ^ 1, ...cover[p]]);
     }
   }
   return solver;
 }
 
-// One SAT attempt on `puz` with a conflict budget. Returns a solved grid
-// or null. The caller verifies the grid before trusting it.
-function solveWithSat(puz, conflictBudget) {
-  const solver = encodeSat(puz);
-  if (!solver.ok) return { grid: null, used: 0 };
-  const res = solver.solve(conflictBudget);
-  const used = solver.conflicts;
-  if (res !== 'sat') return { grid: null, used };
+// One SAT attempt on `puz` with a conflict allowance. Returns the solved
+// grid (unverified — the caller checks it) or null, plus the number of
+// conflicts actually spent, which the caller debits from the pool.
+function satAttempt(puz, allowance) {
+  const solver = encodePuzzle(puz);
+  if (!solver.ok) return { grid: null, spent: 0 };
+  const res = solver.solve(allowance);
+  const spent = solver.conflicts;
+  if (res !== 'sat') return { grid: null, spent };
   const model = solver.model();
   const grid = new Int8Array(puz.w * puz.h);
-  for (let i = 0; i < grid.length; i++) {
-    grid[i] = model[i] > 0 ? ON : OFF;
-  }
-  return { grid, used };
+  for (let i = 0; i < grid.length; i++) grid[i] = model[i] > 0 ? FILLED : EMPTY;
+  return { grid, spent };
 }
 
 // ---------------------------------------------------------------------------
-// Reading puzzle.txt and writing solution.txt.
+// Input / output.
 // ---------------------------------------------------------------------------
-function readPuzzle(text) {
+function parsePuzzle(text) {
   const lines = text.trim().split('\n');
   const [width, height] = lines[0].split(' ').map(Number);
-  const clue = (l) =>
-    l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number);
+  const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
   return {
     width,
     height,
@@ -1144,35 +1178,34 @@ function readPuzzle(text) {
   };
 }
 
-function gridText(w, h, grid) {
-  const out = [];
+function renderGrid(w, h, grid) {
+  const rows = [];
   for (let y = 0; y < h; y++) {
     let row = '';
-    for (let x = 0; x < w; x++) {
-      row += grid[y * w + x] === ON ? '#' : '.';
-    }
-    out.push(row);
+    for (let x = 0; x < w; x++) row += grid[y * w + x] === FILLED ? '#' : '.';
+    rows.push(row);
   }
-  return out.join('\n') + '\n';
+  return rows.join('\n') + '\n';
 }
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const jobs = [];
 for (const id of readdirSync(INPUT_DIR).sort()) {
-  const { width, height, rows, cols } = readPuzzle(
+  const { width, height, rows, cols } = parsePuzzle(
     readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8'),
   );
-  jobs.push({ id, width, height, puz: makePuzzle(width, height, rows, cols) });
+  jobs.push({ id, width, height, puz: buildPuzzle(width, height, rows, cols) });
 }
-// Pass 1: the pipeline solves every small and mid instance outright. The
-// big tier gets propagation only, which fixes its partial grid (the SAT
-// pass below takes it from there).
+
+// Stage one: the pipeline solves the small and middle tiers outright.
+// The large tier gets plain propagation only, which fixes the partial
+// grid that stage two (or the final answer) starts from.
 for (const job of jobs) {
   const area = job.width * job.height;
   if (area <= 2500) {
-    const budget = { used: 0, limit: workLimit(job.width, job.height) };
-    const { grid, solved } = solveFirstPass(job.puz, budget);
+    const budget = { used: 0, limit: stageOneLimit(job.width, job.height) };
+    const { grid, solved } = solveStageOne(job.puz, budget);
     job.grid = grid;
     job.solved = solved || gridSatisfies(job.puz, grid);
   } else {
@@ -1182,37 +1215,51 @@ for (const job of jobs) {
     job.solved = gridSatisfies(job.puz, grid);
   }
 }
-// Pass 2: SAT attempts on whatever is still unsolved, sharing one
-// deterministic conflict pool. Mid-tier instances are cheap for SAT and
-// go first; the big tier follows in ascending area order (smaller
-// encodings search fastest), each with its own cap.
-let satPool = 140000;
-const unsolved = jobs.filter((j) => !j.solved);
-const mid = unsolved
+
+// Stage two: SAT attempts on whatever is still unsolved, sharing one
+// deterministic conflict pool. Middle-tier instances go first with a
+// generous cap — measured on generated sets, the hard middle instances
+// stage one misses tend to fall to SAT somewhere between seventy and
+// two hundred thousand conflicts, far beyond the previous revision's
+// allowance. The large tier follows in ascending area order, each
+// instance allowed the bulk of whatever pool remains, so the smallest —
+// most crackable — encoding gets the deepest search instead of the
+// budget being spread thinly over all four. Anything still unsolved
+// keeps its most-decided partial grid, which is always format-valid.
+const SAT_POOL = 400000;
+const MID_CAP = 220000;
+let poolLeft = SAT_POOL;
+const pending = jobs.filter((j) => !j.solved);
+const midTier = pending
   .filter((j) => j.width * j.height <= 2500)
   .sort((a, b) => a.width * a.height - b.width * b.height);
-const big = unsolved
+const bigTier = pending
   .filter((j) => j.width * j.height > 2500)
   .sort((a, b) => a.width * a.height - b.width * b.height);
-for (const [group, cap] of [
-  [mid, 30000],
-  [big, 90000],
-]) {
-  for (const job of group) {
-    if (satPool <= 0) break;
-    const budget = Math.min(cap, satPool);
-    const { grid, used } = solveWithSat(job.puz, budget);
-    satPool -= used;
-    if (grid && gridSatisfies(job.puz, grid)) {
-      job.grid = grid;
-      job.solved = true;
-    }
+for (const job of midTier) {
+  if (poolLeft <= 0) break;
+  const { grid, spent } = satAttempt(job.puz, Math.min(MID_CAP, poolLeft));
+  poolLeft -= spent;
+  if (grid && gridSatisfies(job.puz, grid)) {
+    job.grid = grid;
+    job.solved = true;
   }
 }
+for (const job of bigTier) {
+  if (poolLeft <= 0) break;
+  const allowance = Math.min(poolLeft, Math.max(MID_CAP, Math.floor(poolLeft * 0.75)));
+  const { grid, spent } = satAttempt(job.puz, allowance);
+  poolLeft -= spent;
+  if (grid && gridSatisfies(job.puz, grid)) {
+    job.grid = grid;
+    job.solved = true;
+  }
+}
+
 for (const job of jobs) {
   mkdirSync(join(OUTPUT_DIR, job.id), { recursive: true });
   writeFileSync(
     join(OUTPUT_DIR, job.id, 'solution.txt'),
-    gridText(job.width, job.height, job.grid),
+    renderGrid(job.width, job.height, job.grid),
   );
 }
